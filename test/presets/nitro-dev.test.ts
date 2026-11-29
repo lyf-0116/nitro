@@ -100,6 +100,38 @@ describeIf(supported, "nitro:preset:nitro-dev", async () => {
           expect(status).toBe(200);
           expect(data.result.payload.key).toBe("value");
         });
+
+        it("merges query params with a body payload", async () => {
+          const { data, status } = await callHandler({
+            url: "/_nitro/tasks/test?field=query&array=1&array=2",
+            method: "POST",
+            body: JSON.stringify({ payload: { field: "body", answer: 42 } }),
+          });
+          expect(status).toBe(200);
+          expect(data.result.payload).toEqual({
+            field: "body",
+            array: ["1", "2"],
+            answer: 42,
+          });
+        });
+
+        it("runs concurrent payloads of the same task separately", async () => {
+          const first = callHandler({
+            url: "/_nitro/tasks/sync",
+            method: "POST",
+            body: JSON.stringify({ payload: { tenant: "concurrent-a", wait: 200 } }),
+          });
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          const second = callHandler({
+            url: "/_nitro/tasks/sync",
+            method: "POST",
+            body: JSON.stringify({ payload: { tenant: "concurrent-b" } }),
+          });
+
+          const [firstResult, secondResult] = await Promise.all([first, second]);
+          expect(firstResult.data.result).toEqual({ tenant: "concurrent-a", run: 1 });
+          expect(secondResult.data.result).toEqual({ tenant: "concurrent-b", run: 1 });
+        });
       });
 
       describe("dev error page recovery", () => {

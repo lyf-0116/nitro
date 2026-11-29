@@ -6,6 +6,10 @@ const { closeHookMock, cronMock, cronStopMock, virtualTasks, runTaskMock } = vi.
   return {
     virtualTasks: {
       scheduleRunner: true,
+      scheduledTasks: [
+        { cron: "*/5 * * * *", tasks: ["test"] },
+        { cron: "*/10 * * * *", tasks: ["test"] },
+      ],
       tasks: {
         test: {
           resolve: async () => ({ run: runTaskMock }),
@@ -30,10 +34,9 @@ vi.mock("../../src/runtime/internal/app.ts", () => ({
   useNitroHooks: () => ({ hook: closeHookMock }),
 }));
 vi.mock("#nitro/virtual/tasks", () => ({
-  scheduledTasks: [
-    { cron: "*/5 * * * *", tasks: ["test"] },
-    { cron: "*/10 * * * *", tasks: ["test"] },
-  ],
+  get scheduledTasks() {
+    return virtualTasks.scheduledTasks;
+  },
   get scheduleRunner() {
     return virtualTasks.scheduleRunner;
   },
@@ -225,6 +228,27 @@ describe("shutdown hook", () => {
     await done;
   });
 
+  it("waits for every payload of the same task", async () => {
+    const [first, second] = [deferred(), deferred()];
+    runTaskMock
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const { runTask, shutdown } = await setup();
+
+    const firstRun = runTask("test", { payload: { tenant: "a" } });
+    const secondRun = runTask("test", { payload: { tenant: "b" } });
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(2));
+    let isDone = false;
+    const done = shutdown().then(() => (isDone = true));
+
+    first.resolve();
+    await sleep();
+    expect(isDone).toBe(false);
+
+    second.resolve();
+    await Promise.all([done, firstRun, secondRun]);
+  });
+
   it("waits for tasks that are still loading", async () => {
     const loaded = deferred();
     const resolve = virtualTasks.tasks.test.resolve;
@@ -259,6 +283,96 @@ describe("shutdown hook", () => {
 
     abort();
     expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("`test`"));
+  });
+});
+
+describe("runTask", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    runTaskMock.mockReset();
+    virtualTasks.scheduleRunner = true;
+    virtualTasks.scheduledTasks = [
+      { cron: "*/5 * * * *", tasks: ["test"] },
+      { cron: "*/10 * * * *", tasks: ["test"] },
+    ];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("runs different payloads of the same task concurrently", async () => {
+    const first = deferred();
+    runTaskMock
+      .mockImplementationOnce((event) => first.promise.then(() => ({ result: event.payload })))
+      .mockImplementationOnce((event) => ({ result: event.payload }));
+    const { runTask } = await import("../../src/runtime/internal/task.ts");
+
+    const firstRun = runTask("test", { payload: { tenant: "a" } });
+    const secondRun = runTask("test", { payload: { tenant: "b" } });
+
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledTimes(2));
+    expect(runTaskMock.mock.calls[0]![0]).toMatchObject({ payload: { tenant: "a" } });
+    expect(runTaskMock.mock.calls[1]![0]).toMatchObject({ payload: { tenant: "b" } });
+
+    first.resolve();
+    await expect(firstRun).resolves.toEqual({ result: { tenant: "a" } });
+    await expect(secondRun).resolves.toEqual({ result: { tenant: "b" } });
+  });
+
+  it("deduplicates the same payload while ignoring scheduledTime", async () => {
+    const running = deferred();
+    runTaskMock.mockImplementationOnce((event) =>
+      running.promise.then(() => ({ result: event.payload }))
+    );
+    const { runTask } = await import("../../src/runtime/internal/task.ts");
+
+    const firstRun = runTask("test", {
+      payload: { scheduledTime: 1_000_000, tenant: "a", region: "eu" },
+    });
+    const secondRun = runTask("test", {
+      payload: { region: "eu", scheduledTime: 2_000_000, tenant: "a" },
+    });
+
+    await vi.waitFor(() => expect(runTaskMock).toHaveBeenCalledOnce());
+    running.resolve();
+    await expect(Promise.all([firstRun, secondRun])).resolves.toEqual([
+      { result: { scheduledTime: 1_000_000, tenant: "a", region: "eu" } },
+      { result: { scheduledTime: 1_000_000, tenant: "a", region: "eu" } },
+    ]);
+  });
+});
+
+describe("runCronTasks", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    runTaskMock.mockReset();
+    virtualTasks.scheduledTasks = [
+      { cron: "0 3 * * *", tasks: ["test", "other"] },
+      { cron: "*/10 * * * *", tasks: ["test"] },
+    ];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("settles all tasks when one of them rejects", async () => {
+    const error = new Error("boom");
+    runTaskMock
+      .mockImplementationOnce(async () => {
+        throw error;
+      })
+      .mockImplementationOnce(() => ({ result: "ok" }));
+    const { runCronTasks } = await import("../../src/runtime/internal/task.ts");
+
+    const results = await runCronTasks("0 3 * * *", { payload: { tenant: "a" } });
+
+    expect(runTaskMock).toHaveBeenCalledTimes(2);
+    expect(results).toEqual([
+      { status: "rejected", reason: error },
+      { status: "fulfilled", value: { result: "ok" } },
+    ]);
   });
 });
 

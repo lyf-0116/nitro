@@ -1,4 +1,4 @@
-import { H3, type H3Event } from "h3";
+import { H3, getQuery, type H3Event } from "h3";
 import { runTask } from "../task.ts";
 
 import { scheduledTasks, tasks } from "#nitro/virtual/tasks";
@@ -7,7 +7,7 @@ const taskHandler = async (event: H3Event) => {
   const name = event.context.params?.name;
   const body = (await event.req.json().catch(() => ({}))) as Record<string, unknown>;
   const payload = {
-    ...Object.fromEntries(event.url.searchParams.entries()),
+    ...getQuery(event),
     ...((body.payload as Record<string, unknown>) ?? body),
   };
   return await runTask(name!, {

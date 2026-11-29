@@ -21,7 +21,7 @@ export function defineTask<RT = unknown>(def: Task<RT>): Task<RT> {
   return def;
 }
 
-const __runningTasks__: { [name: string]: Promise<TaskResult<any>> | undefined } = {};
+const __runningTasks__: { [key: string]: Promise<TaskResult<any>> | undefined } = {};
 let __shutdownWaitUntil__: NitroShutdownContext["waitUntil"] | undefined;
 
 /** @experimental */
@@ -29,8 +29,9 @@ export async function runTask<RT = unknown>(
   name: string,
   { payload = {}, context = {} }: { payload?: TaskPayload; context?: TaskContext } = {}
 ): Promise<TaskResult<RT>> {
-  if (__runningTasks__[name]) {
-    return __runningTasks__[name];
+  const taskKey = getTaskKey(name, payload);
+  if (__runningTasks__[taskKey]) {
+    return __runningTasks__[taskKey];
   }
 
   if (!(name in tasks)) {
@@ -49,13 +50,13 @@ export async function runTask<RT = unknown>(
 
   const taskEvent: TaskEvent = { name, payload, context };
   const running = tasks[name].resolve().then((handler) => (handler as Task<RT>).run(taskEvent));
-  __runningTasks__[name] = running;
+  __runningTasks__[taskKey] = running;
   __shutdownWaitUntil__?.(running.catch(() => {}));
 
   try {
     return await running;
   } finally {
-    delete __runningTasks__[name];
+    delete __runningTasks__[taskKey];
   }
 }
 
@@ -115,9 +116,9 @@ export function getCronTasks(cron: string): string[] {
 export async function runCronTasks(
   cron: string,
   ctx: { payload?: TaskPayload; context?: TaskContext }
-): Promise<TaskResult[]> {
+): Promise<PromiseSettledResult<TaskResult>[]> {
   await useNitroApp().ready;
-  return Promise.all(getCronTasks(cron).map((name) => runTask(name, ctx)));
+  return Promise.allSettled(getCronTasks(cron).map((name) => runTask(name, ctx)));
 }
 
 function stopCronJobs(cronJobs: Cron[]): void {
@@ -131,8 +132,44 @@ function stopCronJobs(cronJobs: Cron[]): void {
 }
 
 function warnRunningTasks(): void {
-  const names = Object.keys(__runningTasks__).map((name) => `\`${name}\``);
+  const names = [
+    ...new Set(Object.keys(__runningTasks__).map((key) => key.split(TASK_KEY_SEPARATOR)[0])),
+  ].map((name) => `\`${name}\``);
   if (names.length > 0) {
     console.warn(`[nitro] Tasks still running after the shutdown timeout: ${names.join(", ")}`);
   }
+}
+
+const TASK_KEY_SEPARATOR = "\0";
+
+function getTaskKey(name: string, payload: TaskPayload): string {
+  return `${name}${TASK_KEY_SEPARATOR}${stringifyTaskPayload(payload)}`;
+}
+
+function stringifyTaskPayload(payload: TaskPayload): string {
+  if (!payload || typeof payload !== "object") {
+    return JSON.stringify(payload) ?? "undefined";
+  }
+  const { scheduledTime: _scheduledTime, ...rest } = payload;
+  const seen = new WeakSet<object>();
+  return (
+    JSON.stringify(rest, (_key, value) => {
+      if (value && typeof value === "object") {
+        if (seen.has(value)) {
+          return "[Circular]";
+        }
+        seen.add(value);
+        if (Array.isArray(value)) {
+          return value;
+        }
+        const record = value as Record<string, unknown>;
+        return Object.fromEntries(
+          Object.keys(record)
+            .sort()
+            .map((key) => [key, record[key]])
+        );
+      }
+      return value;
+    }) ?? "undefined"
+  );
 }
