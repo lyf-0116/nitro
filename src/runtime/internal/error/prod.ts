@@ -1,5 +1,11 @@
-import { HTTPError, type H3Event, type HTTPEvent } from "h3";
-import { createErrorHeaders, type InternalHandlerResponse } from "./utils.ts";
+import { HTTPError, type HTTPEvent } from "h3";
+import {
+  createErrorHeaders,
+  createErrorRedirectResponse,
+  resolveErrorDecision,
+  type ErrorHandlerOptions,
+  type InternalHandlerResponse,
+} from "./utils.ts";
 import { FastResponse } from "srvx";
 import type { NitroErrorHandler } from "nitro/types";
 
@@ -13,19 +19,18 @@ const errorHandler: NitroErrorHandler = (error, event) => {
 
 export default errorHandler;
 
-export function defaultHandler(error: HTTPError, event: HTTPEvent): InternalHandlerResponse {
-  const unhandled = error.unhandled ?? !HTTPError.isError(error);
-  const { status = 500, statusText = "" } = unhandled ? {} : error;
+export function defaultHandler(
+  error: HTTPError,
+  event: HTTPEvent,
+  // Production always responds with JSON; the options are accepted for
+  // parity with the dev default handler (`{ json: true }` from custom handlers).
+  _opts?: ErrorHandlerOptions
+): InternalHandlerResponse {
+  const decision = resolveErrorDecision(error, event);
+  const { unhandled, status, statusText } = decision;
 
-  if (status === 404) {
-    const url = (event as H3Event).url || new URL(event.req.url);
-    const baseURL = import.meta.baseURL || "/";
-    if (/^\/[^/]/.test(baseURL) && !url.pathname.startsWith(baseURL)) {
-      return {
-        status: 302,
-        headers: new Headers({ location: `${baseURL}${url.pathname.slice(1)}${url.search}` }),
-      };
-    }
+  if (decision.redirect) {
+    return createErrorRedirectResponse(error, event, decision);
   }
 
   const headers = createErrorHeaders(error, event, unhandled);

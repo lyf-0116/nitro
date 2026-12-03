@@ -998,6 +998,27 @@ export function testNitro(
       });
     }
 
+    it("passes { json: true } to the default handler from custom error handlers", async () => {
+      // `test/fixture/error.ts` calls the injected `defaultHandler` with
+      // `{ json: true }` for `?json` requests and wraps its body under `json`.
+      // The option must be accepted by both the dev and production handlers.
+      const res = await callHandler({
+        url: "/errors/throw?json",
+        headers: { Accept: "text/html" },
+      });
+      expect(res.status).toBe(200);
+      expect(res.data).toMatchObject({
+        json: {
+          error: true,
+          status: 503,
+          statusText: "Custom Status Text",
+          message: "Handled error",
+          data: { custom: "data" },
+          custom: "body",
+        },
+      });
+    });
+
     for (const errorAction of ["throw", "return"]) {
       it(`handled errors (${errorAction})`, async () => {
         const res = await callHandler({ url: `/errors/throw?handled&action=${errorAction}` });

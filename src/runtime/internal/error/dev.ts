@@ -1,7 +1,12 @@
 import { HTTPError, type HTTPEvent } from "h3";
-import { getRequestURL } from "h3";
-import { createErrorHeaders, defineErrorHandler } from "./utils.ts";
-import type { InternalHandlerResponse } from "./utils.ts";
+import {
+  createErrorHeaders,
+  createErrorRedirectResponse,
+  defineErrorHandler,
+  resolveErrorDecision,
+  type ErrorHandlerOptions,
+  type InternalHandlerResponse,
+} from "./utils.ts";
 import { FastResponse } from "srvx";
 import type { NitroErrorHandler } from "nitro/types";
 import { loadStackTrace } from "./_stack.ts";
@@ -24,23 +29,13 @@ export default errorHandler;
 export async function defaultHandler(
   error: HTTPError,
   event: HTTPEvent,
-  opts?: { silent?: boolean; json?: boolean }
+  opts?: ErrorHandlerOptions
 ): Promise<InternalHandlerResponse> {
-  const unhandled = error.unhandled ?? !HTTPError.isError(error);
-  const { status = 500, statusText = "" } = unhandled ? {} : error;
-  const url = getRequestURL(event, { xForwardedHost: true, xForwardedProto: true });
+  const decision = resolveErrorDecision(error, event);
+  const { unhandled, status, statusText, url } = decision;
 
-  // Redirects with base URL
-  if (status === 404) {
-    const baseURL = import.meta.baseURL || "/";
-    if (/^\/[^/]/.test(baseURL) && !url.pathname.startsWith(baseURL)) {
-      return {
-        status: 302,
-        statusText: "Found",
-        headers: new Headers({ location: `${baseURL}${url.pathname.slice(1)}${url.search}` }),
-        body: `Redirecting...`,
-      };
-    }
+  if (decision.redirect) {
+    return createErrorRedirectResponse(error, event, decision);
   }
 
   // Load stack trace with source maps
@@ -56,7 +51,7 @@ export async function defaultHandler(
     console.error(ansiError + "\n");
   }
 
-  // Use HTML response only when user-agent expects it (browsers)
+  // Use HTML response only when the caller forces JSON or the user-agent expects it (browsers)
   const useJSON = opts?.json ?? !event.req.headers.get("accept")?.includes("text/html");
 
   const headers = createErrorHeaders(error, event, unhandled);
