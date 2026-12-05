@@ -133,13 +133,9 @@ export function initNitroRouting(nitro: Nitro) {
     routedMiddleware._update(
       _middleware
         .filter((h) => !isGlobalMiddleware(h))
-        .flatMap((h) => {
-          const route = { ...h, method: h.method || "", data: handlerWithImportHash(h) };
-          // `HEAD` requests are served by `GET` routes, so they run `GET` middleware too
-          return route.method.toUpperCase() === "GET" && h.head !== false
-            ? [route, { ...route, method: "HEAD" }]
-            : [route];
-        })
+        .map((h) => ({ ...h, method: h.method || "", data: handlerWithImportHash(h) })),
+      // `HEAD` requests are served by `GET` routes, so they run `GET` middleware too
+      { headFromGet: true }
     );
   };
 
@@ -189,12 +185,18 @@ export class Router<T> {
   _routes?: Route<T>[];
   _router?: RouterContext<T>;
   /**
+   * Trie used by {@link matchAll}. Its `HEAD` fallback copies point at the original
+   * `GET` route data (never at duplicated entries), so a `HEAD` request runs every
+   * eligible `GET` middleware exactly once while {@link routes} stays free of copies.
+   */
+  _matchAllRouter?: RouterContext<T>;
+  /**
    * Cached output of {@link compileToString}, invalidated by {@link _update}.
    *
    * Only one result is cached: each Router instance must always be compiled with
-   * the same `opts`. Compiling one instance with differing `opts` would silently
-   * return the first result, since `opts` holds a `serialize` closure and is
-   * therefore not hashable into a cache key.
+   * the same `opts` (including `matchAll`). Compiling one instance with differing
+   * `opts` would silently return the first result, since `opts` holds a `serialize`
+   * closure and is therefore not hashable into a cache key.
    */
   _compiled?: string;
   _baseURL: string;
@@ -202,11 +204,11 @@ export class Router<T> {
 
   constructor(baseURL?: string, opts?: RouterOptions) {
     this._normalize = opts?.normalize !== false;
-    this._update([]);
     this._baseURL = baseURL ? (this._normalize ? normalizeRoute(baseURL) : baseURL) : "";
     if (this._baseURL.endsWith("/")) {
       this._baseURL = this._baseURL.slice(0, -1);
     }
+    this._update([]);
   }
 
   get routes() {
@@ -214,37 +216,38 @@ export class Router<T> {
   }
 
   /**
-   * @param opts.merge Merge the method-agnostic catch-all handlers of the base URL.
+   * @param opts.merge Merge the method-agnostic catch-all handlers of the base URL into a
+   *   single route entry whose `data` is an array. Both {@link routes} and the tries share
+   *   that one merged entry, so there is a single source of truth to serialize.
    * @param opts.headFromGet Also match `HEAD` requests with `GET` routes, unless a `HEAD`
-   *   route has the same pattern or the (first) `GET` route of the pattern sets `head: false`. Only the compiled matcher
-   *   gets the `HEAD` copies: {@link routes} stays as registered.
+   *   route has the same pattern or the (first) `GET` route of the pattern sets `head: false`.
+   *   The `HEAD` copies exist only in the matching tries: {@link routes} stays as registered.
    */
   _update(routes: Route<T>[], opts?: { merge?: boolean; headFromGet?: boolean }) {
-    this._routes = routes;
-    this._router = createRouter<T>();
     this._compiled = undefined;
-    const patterns = routes.map((route) =>
-      this._normalize ? normalizeRoute(route.route) : route.route
-    );
-    for (let i = 0; i < routes.length; i++) {
-      addRoute(this._router, routes[i].method, this._baseURL + patterns[i], routes[i].data);
+    const baseURL = this._baseURL;
+    const normalized = routes.map((route) => ({
+      route,
+      pattern: this._normalize ? normalizeRoute(route.route) : route.route,
+    }));
+
+    const merged = opts?.merge ? mergeCatchAllRoutes(normalized) : normalized;
+    this._routes = merged.map((entry) => entry.route);
+
+    this._router = createRouter<T>();
+    for (const { route, pattern } of merged) {
+      addRoute(this._router, route.method, baseURL + pattern, route.data);
     }
     if (opts?.headFromGet) {
-      // A pattern is skipped once handled: rou3 serves the first `GET` route of a pattern
-      const handled = new Set(patterns.filter((_, i) => routes[i].method.toUpperCase() === "HEAD"));
-      for (let i = 0; i < routes.length; i++) {
-        const route = routes[i];
-        if (route.method.toUpperCase() !== "GET" || handled.has(patterns[i])) {
-          continue;
-        }
-        handled.add(patterns[i]);
-        if (route.head !== false) {
-          addRoute(this._router, "HEAD", this._baseURL + patterns[i], route.data);
-        }
-      }
+      addHeadFallback(this._router, merged, baseURL);
     }
-    if (opts?.merge) {
-      mergeCatchAll(this._router, this._baseURL);
+
+    this._matchAllRouter = createRouter<T>();
+    for (const { route, pattern } of merged) {
+      addRoute(this._matchAllRouter, route.method, baseURL + pattern, route.data);
+    }
+    if (opts?.headFromGet) {
+      addHeadFallback(this._matchAllRouter, merged, baseURL);
     }
   }
 
@@ -256,25 +259,8 @@ export class Router<T> {
     if (this._compiled) {
       return this._compiled;
     }
-    this._compiled = compileRouterToString(this._router!, opts);
-
-    // TODO: Upstream to rou3 compiler
-    const onlyWildcard =
-      this.routes.length === 1 && this.routes[0].route === "/**" && this.routes[0].method === "";
-    if (onlyWildcard) {
-      // Optimize for single wildcard route
-      const data = (opts?.serialize || JSON.stringify)(this.routes[0].data);
-      const base = this._baseURL;
-      let retCode = `{data,params:w?{"0":w,_:w}:{}}`;
-      if (opts?.matchAll) {
-        retCode = `[${retCode}]`;
-      }
-      const guardCode = base
-        ? `if(p!==${JSON.stringify(base)}&&!p.startsWith(${JSON.stringify(base + "/")})){return ${opts?.matchAll ? "[]" : "undefined"};}`
-        : "";
-      this._compiled = /* js */ `/* @__PURE__ */ (() => {const data=${data};return ((_m, p)=>{${guardCode}if(p.charCodeAt(p.length-1)===47)p=p.slice(0,-1);const w=p.slice(${base.length + 1});return ${retCode};})})()`;
-    }
-
+    const router = opts?.matchAll ? this._matchAllRouter! : this._router!;
+    this._compiled = compileRouterToString(router, opts);
     return this._compiled;
   }
 
@@ -284,7 +270,9 @@ export class Router<T> {
 
   matchAll(method: string, path: string): T[] {
     // Returns from less specific to more specific matches
-    return findAllRoutes(this._router!, method, this._lookupPath(path)).map((route) => route.data);
+    return findAllRoutes(this._matchAllRouter!, method, this._lookupPath(path)).map(
+      (route) => route.data
+    );
   }
 
   _lookupPath(path: string) {
@@ -294,25 +282,64 @@ export class Router<T> {
   }
 }
 
-function mergeCatchAll(router: RouterContext<unknown>, baseURL: string) {
-  let node: RouterContext<unknown>["root"] | undefined = router.root;
-  for (const segment of baseURL.split("/")) {
-    if (!segment) {
+/**
+ * Merges the method-agnostic catch-all (`/**`) entries of the base URL into one entry with
+ * an array `data`, mirroring the merge previously applied to the trie only. The returned
+ * list keeps the registration order and shares every other entry by reference.
+ */
+function mergeCatchAllRoutes<T>(
+  entries: { route: Route<T>; pattern: string }[]
+): { route: Route<T>; pattern: string }[] {
+  const catchAllPattern = "/**";
+  const indexes = entries
+    .map((entry, i) => (entry.route.method === "" && entry.pattern === catchAllPattern ? i : -1))
+    .filter((i) => i !== -1);
+  if (indexes.length < 2) {
+    return entries;
+  }
+  const mergedData = indexes.map((i) => entries[i]!.route.data) as unknown as T;
+  const first = entries[indexes[0]!]!;
+  const mergedEntry = { ...first, route: { ...first.route, data: mergedData } };
+  const skip = new Set(indexes.slice(1));
+  const mergedEntries: { route: Route<T>; pattern: string }[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (skip.has(i)) {
       continue;
     }
-    node = node?.static?.[segment];
-    if (!node) {
-      return;
+    mergedEntries.push(i === indexes[0] ? mergedEntry : entries[i]!);
+  }
+  return mergedEntries;
+}
+
+/**
+ * Registers `HEAD` copies of `GET` routes into the trie only — the routes list keeps the
+ * raw `GET` entries. A pattern with an explicit `HEAD` route is skipped entirely, and so is
+ * a pattern whose first `GET` route opts out with `head: false`. Every other `GET` route of
+ * the pattern gets a copy sharing its `data`, so `matchAll` runs each handler once while a
+ * single-result `match` keeps serving the first `GET` route.
+ */
+function addHeadFallback<T>(
+  router: RouterContext<T>,
+  entries: { route: Route<T>; pattern: string }[],
+  baseURL: string
+) {
+  const explicitHead = new Set(
+    entries
+      .filter((entry) => (entry.route.method || "").toUpperCase() === "HEAD")
+      .map((entry) => entry.pattern)
+  );
+  const skipped = new Set<string>();
+  for (const { route, pattern } of entries) {
+    const method = (route.method || "").toUpperCase();
+    if (method !== "GET" || explicitHead.has(pattern) || skipped.has(pattern)) {
+      continue;
+    }
+    if (route.head !== false) {
+      addRoute(router, "HEAD", baseURL + pattern, route.data);
+    } else {
+      skipped.add(pattern);
     }
   }
-  const handlers = node?.wildcard?.methods?.[""];
-  if (!handlers || handlers.length < 2) {
-    return;
-  }
-  handlers.splice(0, handlers.length, {
-    ...handlers[0],
-    data: handlers.map((h) => h.data),
-  });
 }
 
 function encodePattern(pattern: string) {

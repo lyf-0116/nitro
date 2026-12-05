@@ -3,6 +3,7 @@ import { HTTPError, composeMiddleware, mockEvent } from "h3";
 import type { Middleware } from "h3";
 import { addRoute, createRouter } from "rou3";
 import { compileRouter } from "rou3/compiler";
+import { Router } from "../../src/routing.ts";
 
 const { findRouteRules } = vi.hoisted(() => ({
   findRouteRules: vi.fn(() => []),
@@ -128,6 +129,38 @@ describe("runtime middleware wrappers", () => {
     const next = vi.fn();
     expect(await middleware(mockEvent("/a"), next)).toBe("stopped");
     expect(next).not.toHaveBeenCalled();
+  });
+
+  it("routed: GET middleware runs exactly once for a HEAD request through the Nitro router", async () => {
+    const calls: Record<string, number> = {};
+    const count =
+      (name: string): Middleware =>
+      (event, next) => {
+        calls[name] = (calls[name] || 0) + 1;
+        return next();
+      };
+
+    const router = new Router<Middleware>("/base");
+    router._update(
+      [
+        { route: "/admin/**", method: "GET", data: count("scoped") },
+        { route: "/**", method: "", data: count("catch-all") },
+      ],
+      { headFromGet: true }
+    );
+    const middleware = createRoutedMiddleware((method, pathname) =>
+      router.matchAll(method, pathname).map((data) => ({ data }))
+    );
+    const next = vi.fn(() => "handler");
+
+    await middleware(mockEvent("/base/admin/users", { method: "HEAD" }), next);
+    expect(calls).toEqual({ "catch-all": 1, scoped: 1 });
+
+    await middleware(mockEvent("/base/admin/users", { method: "GET" }), next);
+    expect(calls).toEqual({ "catch-all": 2, scoped: 2 });
+
+    // The raw routes list keeps only the registered entries — no HEAD copy.
+    expect(router.routes.map((r) => r.method)).toEqual(["GET", ""]);
   });
 
   it("method not allowed: matches nothing when the path is not routed", () => {

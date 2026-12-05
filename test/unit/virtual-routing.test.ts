@@ -4,7 +4,27 @@ import { toFetchHandler } from "srvx/node";
 import type { NodeHttp1Handler } from "srvx";
 import type { Nitro, NitroEventHandler } from "nitro/types";
 
+import { initNitroRouting } from "../../src/routing.ts";
 import routing from "../../src/build/virtual/routing.ts";
+
+function createFullNitro(handlers: NitroEventHandler[], baseURL = "/"): Nitro {
+  const nitro = {
+    options: {
+      tracingChannel: undefined,
+      baseURL,
+      routeRules: {},
+      routes: {},
+      handlers,
+      serveStatic: false,
+      publicAssets: [],
+      virtual: {},
+    },
+    scannedHandlers: [],
+  } as unknown as Nitro;
+  initNitroRouting(nitro);
+  nitro.routing.sync();
+  return nitro;
+}
 
 function createNitroStub(
   opts: {
@@ -93,6 +113,31 @@ describe("virtual/routing template", () => {
     expect(template).toContain(
       `h3.defineLazyEventHandler(() => import("/path/to/handler.ts").then(m => ({ fetch: srvxNode.toFetchHandler(m.default) })));`
     );
+  });
+
+  it("emits one multiHandler and one import per handler for a merged catch-all", async () => {
+    const nitro = createFullNitro(
+      [
+        { route: "/**", lazy: true, handler: "/renderer.ts" },
+        { route: "/**", lazy: false, handler: "/entry.ts" },
+        { route: "/other", method: "GET", handler: "/other.ts" },
+      ],
+      "/console"
+    );
+    const template = await routing(nitro).template();
+
+    // Each source handler is imported exactly once
+    for (const handler of ["/renderer.ts", "/entry.ts", "/other.ts"]) {
+      const pattern = new RegExp(`(?:from |import\\()${JSON.stringify(handler)}[)]?`, "g");
+      expect(template.match(pattern)).toHaveLength(1);
+    }
+
+    // The two catch-all handlers share one serialized entry: a single multiHandler *call*
+    // (the helper definition `const multiHandler = ...` is always emitted separately).
+    const callSites = template
+      .split("\n")
+      .filter((line) => line.includes("multiHandler(") && !line.includes("const multiHandler"));
+    expect(callSites).toHaveLength(1);
   });
 });
 
